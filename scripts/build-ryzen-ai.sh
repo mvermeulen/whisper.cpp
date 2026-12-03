@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# Build whisper.cpp tuned for an AMD Ryzen AI APU (Zen 5 CPU + RDNA 3.5 iGPU) with ROCm/HIP.
+#
+# Usage:
+#   ./scripts/build-ryzen-ai.sh [options]
+#
+# Options:
+#   -c, --clean        remove the build dir first
+#   -j, --jobs N       parallel build jobs (default: nproc)
+#   -B, --build-dir D  build dir (default: build-rocm)
+#   -a, --arch GFX     GPU target, e.g. gfx1151, gfx1152 (default: auto-detect)
+#       --lto          enable link time optimization for the CPU code
+#       --tests        also build tests
+#   -h, --help         show this help
+#
+# Extra args after "--" go to cmake configure, e.g.:
+#   ./scripts/build-ryzen-ai.sh -- -DWHISPER_SDL2=ON -DWHISPER_COMMON_FFMPEG=ON
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+CLEAN=0
+LTO=OFF
+TESTS=OFF
+JOBS="$(nproc)"
+BUILD_DIR="${ROOT_DIR}/build-rocm"
+GPU_ARCH=""
+EXTRA_ARGS=()
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -c|--clean)     CLEAN=1 ;;
+        -j|--jobs)      JOBS="$2"; shift ;;
+        -B|--build-dir) BUILD_DIR="$(realpath -m "$2")"; shift ;;
+        -a|--arch)      GPU_ARCH="$2"; shift ;;
+        --lto)          LTO=ON ;;
+        --tests)        TESTS=ON ;;
+        -h|--help)      sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --)             shift; EXTRA_ARGS=("$@"); break ;;
+        *) echo "error: unknown argument: $1" >&2; exit 1 ;;
+    esac
+    shift
+done
+
+for tool in cmake hipconfig; do
+    if ! command -v "${tool}" &>/dev/null; then
+        echo "error: ${tool} not found" >&2
+        exit 1
+    fi
+done
+
+# hipconfig -R gives the real ROCm root (may differ from /opt/rocm on newer layouts)
+ROCM_PATH="$(hipconfig -R)"
+HIP_CLANG_DIR="$(hipconfig -l)"
+export ROCM_PATH
+export HIP_PATH="${ROCM_PATH}"
+export HIPCXX="${HIP_CLANG_DIR}/clang"
+
+if [ -z "${GPU_ARCH}" ]; then
+    if command -v rocm_agent_enumerator &>/dev/null; then
+        GPU_ARCH="$(rocm_agent_enumerator | grep -v '^gfx000$' | sort -u | paste -sd ';' -)"
+    elif command -v rocminfo &>/dev/null; then
+        GPU_ARCH="$(rocminfo | grep -oE '^\s+Name:\s+gfx[0-9a-f]+' | awk '{print $2}' | sort -u | paste -sd ';' -)"
+    fi
+fi
+if [ -z "${GPU_ARCH}" ]; then
+    echo "error: no AMD GPU found, pass --arch (e.g. --arch gfx1151)" >&2
+    exit 1
+fi
+
+GENERATOR=()
+if command -v ninja &>/dev/null; then
+    GENERATOR=(-G Ninja)
+fi
+
+LAUNCHER=()
+if command -v ccache &>/dev/null; then
+    LAUNCHER=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_HIP_COMPILER_LAUNCHER=ccache)
+fi
+
+echo "ROCm:       ${ROCM_PATH} ($(hipconfig --version))"
+echo "GPU target: ${GPU_ARCH}"
+echo "CPU:        $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)"
+echo "Build dir:  ${BUILD_DIR}"
+
+if [ "${CLEAN}" -eq 1 ]; then
+    rm -rf "${BUILD_DIR}"
+fi
+
+# GGML_NATIVE: -march=native, picks up Zen 5 AVX-512 (VNNI, BF16, VBMI) for the CPU backend
+# GGML_HIP_NO_VMM=ON is the default and is what the APU needs
+cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" "${GENERATOR[@]}" "${LAUNCHER[@]}" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DGGML_NATIVE=ON \
+    -DGGML_LTO="${LTO}" \
+    -DGGML_OPENMP=ON \
+    -DGGML_HIP=ON \
+    -DGGML_HIP_GRAPHS=ON \
+    -DGPU_TARGETS="${GPU_ARCH}" \
+    -DWHISPER_BUILD_TESTS="${TESTS}" \
+    "${EXTRA_ARGS[@]}"
+
+cmake --build "${BUILD_DIR}" --config Release -j "${JOBS}"
+
+cat <<EOF
+
+Build done: ${BUILD_DIR}/bin
+
+Runtime tips for this APU (numbers from gfx1151, 28 min podcast, see scripts/bench-ryzen-ai.py):
+  - Best model for accuracy and speed: ./models/download-ggml-model.sh large-v3-turbo-q8_0
+    (50x real time, half the size of large-v3-turbo and 17% faster)
+  - The GPU is used by default (-ng disables it), flash attention is on by default (-nfa disables it)
+  - Check the iGPU is found: the log should show "ggml_cuda_init: found 1 ROCm devices"
+  - ROCm and Vulkan are within 15% of each other end to end: ROCm is ahead on large-v3-turbo (+14%) and medium (+10%),
+    Vulkan on tiny, base and large-v3-turbo-q8_0 (+6-9%)
+  - The GPU runs the encoder 5-11x faster than the CPU, a full transcription 1.2-2.3x faster
+  - Keep timestamps: -nt (--no-timestamps) dropped about half the words of the podcast
+  - Greedy decoding -bs 1 is 1.15-1.5x faster than the default beam search, ~5% of words differ
+  - Other GPU users (e.g. Ollama) slowed transcription 1.5-4x, stop them for benchmarks
+  - For CPU-only runs use the physical core count: -t $(lscpu -p=CORE | grep -v '^#' | sort -u | wc -l)
+  - WAV, MP3, FLAC and OGG work at any sample rate; for other formats build with -DWHISPER_COMMON_FFMPEG=ON or:
+      ffmpeg -i in.m4a -ar 16000 -ac 1 -c:a pcm_s16le in.wav
+  - Compare the builds: scripts/bench-ryzen-ai.py -f audio.flac
+EOF
