@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare whisper.cpp builds (ROCm, Vulkan, CPU) on an AMD Ryzen AI APU.
+"""Compare whisper.cpp builds (ROCm, Vulkan, CUDA, CPU) on an AMD Ryzen AI APU.
 
 Two parts per build and model:
   bench       whisper-bench: encoder pass, 256 single-token decodes, batched decode and prompt processing
@@ -11,7 +11,9 @@ Usage:
   ./scripts/bench-ryzen-ai.py -m models/ggml-base.en.bin models/ggml-large-v3-turbo.bin -f samples/long.flac
   ./scripts/bench-ryzen-ai.py --builds rocm vulkan cpu --runs 5 --csv results.csv
 
-Builds come from scripts/build-ryzen-ai.sh (build-rocm) and scripts/build-ryzen-ai-vulkan.sh (build-vulkan).
+Builds come from scripts/build-ryzen-ai.sh (build-rocm), scripts/build-ryzen-ai-vulkan.sh (build-vulkan) and, for a
+laptop with an NVIDIA dGPU, scripts/build-ryzen-ai-cuda.sh (build-cuda). Each build's runtime settings in
+<build dir>/ryzen-ai.env (HSA_OVERRIDE_GFX_VERSION, GGML_VK_VISIBLE_DEVICES) are applied automatically.
 "cpu" runs build-vulkan (or build-rocm) with -ng. Use "powerprofilesctl set performance" for stable numbers.
 """
 
@@ -50,6 +52,19 @@ def build_dir(name):
     return d if (d / "bin" / "whisper-cli").exists() else None
 
 
+def build_env(bdir):
+    """Environment for a build: os.environ plus KEY=VALUE lines from <build dir>/ryzen-ai.env."""
+    env = dict(os.environ)
+    f = bdir / "ryzen-ai.env"
+    if f.exists():
+        for line in f.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.strip()
+    return env
+
+
 def parse_timings(text):
     """Return {key: ms per run, key_total: ms} from whisper_print_timings lines."""
     res = {}
@@ -66,7 +81,7 @@ def run_bench(bdir, model, threads, gpu, runs):
         cmd.append("-ng")
     samples = {k: [] for k in BENCH_KEYS}
     for _ in range(runs):
-        p = subprocess.run(cmd, capture_output=True, text=True)
+        p = subprocess.run(cmd, capture_output=True, text=True, env=build_env(bdir))
         if p.returncode != 0:
             sys.exit(f"error: {' '.join(cmd)} failed:\n{p.stderr[-2000:]}")
         t = parse_timings(p.stderr + p.stdout)
@@ -94,8 +109,9 @@ def run_transcribe(bdir, model, wav, threads, gpu, extra):
     cmd = [str(bdir / "bin" / "whisper-cli"), "-m", str(model), "-f", str(wav), "-t", str(threads)] + extra
     if not gpu:
         cmd.append("-ng")
+    env = build_env(bdir)
     t0 = time.perf_counter()
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    p = subprocess.run(cmd, capture_output=True, text=True, env=env)
     wall = time.perf_counter() - t0
     if p.returncode != 0:
         sys.exit(f"error: {' '.join(cmd)} failed:\n{p.stderr[-2000:]}")
@@ -116,7 +132,7 @@ def similarity(a, b):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("-m", "--models", nargs="+", type=Path, help="model files (default: all models/ggml-*.bin)")
-    ap.add_argument("-b", "--builds", nargs="+", default=["rocm", "vulkan"], choices=["rocm", "vulkan", "cpu"])
+    ap.add_argument("-b", "--builds", nargs="+", default=["rocm", "vulkan"], choices=["rocm", "vulkan", "cuda", "cpu"])
     ap.add_argument("-f", "--audio", type=Path, help="audio file for the transcription test (any format ffmpeg reads)")
     ap.add_argument("-t", "--threads", type=int, default=None, help="threads (default: physical core count)")
     ap.add_argument("-r", "--runs", type=int, default=3, help="whisper-bench runs per point, median is reported")
@@ -140,7 +156,8 @@ def main():
         else:
             builds.append((b, d))
     if not builds:
-        sys.exit("error: no builds, run scripts/build-ryzen-ai.sh and/or scripts/build-ryzen-ai-vulkan.sh")
+        sys.exit("error: no builds, run scripts/build-ryzen-ai.sh, scripts/build-ryzen-ai-vulkan.sh "
+                 "and/or scripts/build-ryzen-ai-cuda.sh")
 
     try:
         profile = subprocess.run(["powerprofilesctl", "get"], capture_output=True, text=True).stdout.strip()

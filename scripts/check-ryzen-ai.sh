@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check that an AMD Ryzen AI APU machine is set up for whisper.cpp (ROCm and Vulkan builds).
+# Check that an AMD Ryzen AI APU machine is set up for whisper.cpp (ROCm, Vulkan and, with an NVIDIA dGPU, CUDA builds).
 # Read-only: changes nothing and needs no sudo. Prints PASS/WARN/FAIL per item with a hint how to fix it.
 #
 # Usage:
@@ -145,7 +145,11 @@ fi
 if have vulkaninfo; then
     VK_DEVS="$(vulkaninfo --summary 2>/dev/null | awk -F= '/deviceName/ { gsub(/^ +| +$/, "", $2); print $2 }')"
     if grep -qv llvmpipe <<< "${VK_DEVS}"; then
-        pass "Vulkan GPU: $(grep -v llvmpipe <<< "${VK_DEVS}" | head -1)"
+        pass "Vulkan GPUs: $(grep -v llvmpipe <<< "${VK_DEVS}" | paste -sd ',' - | sed 's/,/, /g')"
+        if [ "$(grep -vc llvmpipe <<< "${VK_DEVS}")" -gt 1 ]; then
+            info "more than one Vulkan GPU: whisper uses the dGPU unless GGML_VK_VISIBLE_DEVICES picks the iGPU" \
+                 "scripts/build-ryzen-ai-vulkan.sh finds the index and saves it in build-vulkan/ryzen-ai.env"
+        fi
     else
         fail "Vulkan sees only llvmpipe (CPU), not the iGPU" "sudo apt-get install mesa-vulkan-drivers"
     fi
@@ -159,9 +163,18 @@ section "ROCm build (scripts/build-ryzen-ai.sh)"
 if have hipconfig; then
     ROCM_PATH_DET="$(hipconfig -R 2>/dev/null)"
     pass "hipconfig: ROCm at ${ROCM_PATH_DET}, HIP $(hipconfig --version 2>/dev/null)"
+    MULTIARCH="$(gcc -print-multiarch 2>/dev/null || echo x86_64-linux-gnu)"
+
+    # Debian/Ubuntu packages put the device libraries in the clang resource dir instead of ${ROCM}/amdgcn/bitcode
+    if [ -d "${ROCM_PATH_DET}/amdgcn/bitcode" ] || compgen -G "$(hipconfig -l 2>/dev/null)/../lib/clang/*/amdgcn/bitcode/ockl.bc" >/dev/null; then
+        pass "ROCm device libraries found"
+    else
+        fail "ROCm device libraries not found (clang: cannot find ROCm device library)" \
+             "sudo apt-get install rocm-device-libs-$("$(hipconfig -l)/clang" -dumpversion 2>/dev/null | cut -d. -f1)"
+    fi
 
     if [ -n "${GPU_ARCH}" ]; then
-        if have rocm_agent_enumerator && rocm_agent_enumerator 2>/dev/null | grep -qx "${GPU_ARCH}"; then
+        if have rocm_agent_enumerator && rocm_agent_enumerator 2>/dev/null | grep -x "${GPU_ARCH}" >/dev/null; then
             pass "ROCm runtime sees ${GPU_ARCH}"
         else
             fail "ROCm runtime does not list ${GPU_ARCH}" "check: rocminfo | grep gfx"
@@ -169,10 +182,13 @@ if have hipconfig; then
 
         # per-arch math libraries: the AMD packages are split by arch (amdrocm-*-gfxNNNN), installing the wrong one is easy
         for lib in rocblas hipblaslt; do
-            dir="${ROCM_PATH_DET}/lib/${lib}/library"
-            [ -d "${dir}" ] || continue
-            if ls "${dir}" | grep -q "${GPU_ARCH}"; then
+            dir="$(ls -d "${ROCM_PATH_DET}/lib/${lib}/library" "${ROCM_PATH_DET}/lib/${MULTIARCH}/${lib}"/*/library 2>/dev/null | head -1)"
+            [ -n "${dir}" ] || continue
+            if compgen -G "${dir}/*${GPU_ARCH}*" >/dev/null; then
                 pass "${lib} has kernels for ${GPU_ARCH}"
+            elif [[ "${GPU_ARCH}" =~ ^gfx115[023]$ ]] && compgen -G "${dir}/*gfx1151*" >/dev/null; then
+                warn "${lib} has no kernels for ${GPU_ARCH}, but has gfx1151 (same RDNA 3.5 family)" \
+                     "scripts/build-ryzen-ai.sh builds for gfx1151 and saves HSA_OVERRIDE_GFX_VERSION=11.5.1 in build-rocm/ryzen-ai.env"
             else
                 pkg="$(apt-cache pkgnames 2>/dev/null | grep -E "^amdrocm-core-sdk[0-9.]+-${GPU_ARCH}$" | sort -V | tail -1)"
                 fail "${lib} has no kernels for ${GPU_ARCH} (has: $(ls "${dir}" | grep -oE 'gfx[0-9a-f]+' | sort -u | paste -sd ' ' -))" \
@@ -202,6 +218,25 @@ else
 fi
 
 # ---------------------------------------------------------------------------------------------------------------------
+if have nvidia-smi && nvidia-smi &>/dev/null; then
+    section "NVIDIA dGPU (scripts/build-ryzen-ai-cuda.sh)"
+    NV="$(nvidia-smi --query-gpu=name,compute_cap,driver_version --format=csv,noheader | head -1)"
+    pass "NVIDIA GPU: $(echo "${NV}" | cut -d, -f1) (compute$(echo "${NV}" | cut -d, -f2), driver$(echo "${NV}" | cut -d, -f3))"
+    NVCC="$(command -v nvcc || ls /usr/local/cuda/bin/nvcc 2>/dev/null || true)"
+    if [ -n "${NVCC}" ]; then
+        CV="$("${NVCC}" --version | sed -n 's/.*release \([0-9.]*\),.*/\1/p')"
+        CC="$(echo "${NV}" | cut -d, -f2 | tr -d ' .')"
+        if "${NVCC}" --list-gpu-arch 2>/dev/null | grep -x "compute_${CC}" >/dev/null; then
+            pass "CUDA ${CV} at ${NVCC} supports sm_${CC}"
+        else
+            warn "CUDA ${CV} does not know sm_${CC}, the build uses PTX JIT (~30 s on the first run)" "install CUDA 12.8 or newer"
+        fi
+    else
+        info "CUDA toolkit not found, optional for the dGPU build" "https://developer.nvidia.com/cuda-downloads"
+    fi
+fi
+
+# ---------------------------------------------------------------------------------------------------------------------
 section "Models in ${ROOT_DIR}/models"
 
 MODELS="$(find "${ROOT_DIR}/models" -maxdepth 1 -name 'ggml-*.bin' -size +10M -printf '%f\n' 2>/dev/null | sort | paste -sd ' ' -)"
@@ -217,7 +252,7 @@ section "whisper.cpp builds in ${ROOT_DIR}"
 
 # the test model loads in well under a second and is enough to see which backend whisper picks
 TEST_MODEL="${ROOT_DIR}/models/for-tests-ggml-tiny.bin"
-for b in build-rocm build-vulkan; do
+for b in build-rocm build-vulkan build-cuda; do
     bin="${ROOT_DIR}/${b}/bin/whisper-cli"
     if [ ! -x "${bin}" ]; then
         info "${b}: not built"
@@ -233,7 +268,10 @@ for b in build-rocm build-vulkan; do
         info "${b}: built, ${TEST_MODEL} is missing so the GPU is not checked"
         continue
     fi
-    dev="$("${bin}" -m "${TEST_MODEL}" -f "${ROOT_DIR}/samples/jfk.wav" 2>&1 | grep -oE 'using (ROCm|Vulkan)[0-9]+ backend' | head -1)"
+    envf="${ROOT_DIR}/${b}/ryzen-ai.env"
+    dev="$( (set -a; [ -f "${envf}" ] && . "${envf}"; set +a
+             "${bin}" -m "${TEST_MODEL}" -f "${ROOT_DIR}/samples/jfk.wav" 2>&1) \
+           | grep -oE 'using (ROCm|Vulkan|CUDA)[0-9]+ backend|ggml_vulkan: 0 = [^|(]*' | paste -sd ',' - | sed 's/,/, /')"
     if [ -n "${dev}" ]; then
         pass "${b}: ${dev}"
     else

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Build whisper.cpp tuned for an AMD Ryzen AI APU (Zen 5 CPU + RDNA 3.5 iGPU) with Vulkan (Mesa RADV).
+# Works for Strix Point (Ryzen AI 300, e.g. HX 370, Radeon 890M) and Strix Halo (Ryzen AI Max).
 #
 # Usage:
 #   ./scripts/build-ryzen-ai-vulkan.sh [options]
@@ -15,6 +16,10 @@
 # Extra args after "--" go to cmake configure, e.g. -DWHISPER_SDL2=ON -DWHISPER_COMMON_FFMPEG=ON
 #
 # Needs (Ubuntu/Debian): sudo apt-get install libvulkan-dev glslc spirv-headers mesa-vulkan-drivers
+#
+# On laptops with a discrete GPU too (e.g. an NVIDIA RTX), ggml-vulkan uses that one by default. The script finds the
+# AMD iGPU's device index and writes GGML_VK_VISIBLE_DEVICES to <build dir>/ryzen-ai.env:
+#   set -a; . build-vulkan/ryzen-ai.env; set +a; build-vulkan/bin/whisper-cli ...
 
 set -euo pipefail
 
@@ -35,7 +40,7 @@ while [ $# -gt 0 ]; do
         -B|--build-dir) BUILD_DIR="$(realpath -m "$2")"; shift ;;
         --lto)          LTO=ON ;;
         --tests)        TESTS=ON ;;
-        -h|--help)      sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)      sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         --)             shift; EXTRA_ARGS=("$@"); break ;;
         *) echo "error: unknown argument: $1" >&2; exit 1 ;;
     esac
@@ -88,11 +93,39 @@ cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" "${GENERATOR[@]}" "${LAUNCHER[@]}" \
 
 cmake --build "${BUILD_DIR}" --config Release -j "${JOBS}"
 
+# GGML_VK_VISIBLE_DEVICES indexes the raw Vulkan device list, whose order is not the one vulkaninfo prints,
+# so ask whisper itself: load the tiny test model with one device visible at a time
+VK_DEVICE=""
+N_VK_GPUS=0
+TEST_MODEL="${ROOT_DIR}/models/for-tests-ggml-tiny.bin"
+if [ -f "${TEST_MODEL}" ]; then
+    for i in 0 1 2 3; do
+        name="$(GGML_VK_VISIBLE_DEVICES=${i} "${BUILD_DIR}/bin/whisper-cli" -m "${TEST_MODEL}" -f "${ROOT_DIR}/samples/jfk.wav" 2>&1 \
+            | sed -n 's/^ggml_vulkan: 0 = \([^|]*\).*/\1/p' | head -1 | xargs)"
+        [ -n "${name}" ] && [[ "${name}" != *llvmpipe* ]] || continue
+        N_VK_GPUS=$((N_VK_GPUS + 1))
+        if [ -z "${VK_DEVICE}" ] && [[ "${name}" == *AMD* || "${name}" == *Radeon* ]]; then
+            VK_DEVICE="${i}"
+            echo "AMD iGPU:   Vulkan device ${i} = ${name}"
+        fi
+    done
+fi
+{
+    echo "# runtime settings for ${BUILD_DIR}, written by scripts/build-ryzen-ai-vulkan.sh"
+    [ -n "${VK_DEVICE}" ] && [ "${N_VK_GPUS}" -gt 1 ] && echo "GGML_VK_VISIBLE_DEVICES=${VK_DEVICE}"
+    true
+} > "${BUILD_DIR}/ryzen-ai.env"
+if [ -n "${VK_DEVICE}" ] && [ "${N_VK_GPUS}" -gt 1 ]; then
+    echo
+    echo "IMPORTANT: there are ${N_VK_GPUS} Vulkan GPUs and whisper uses the first one by default. For the AMD iGPU run with"
+    echo "  GGML_VK_VISIBLE_DEVICES=${VK_DEVICE} ${BUILD_DIR}/bin/whisper-cli ...   (saved in ${BUILD_DIR}/ryzen-ai.env)"
+fi
+
 cat <<EOF
 
 Build done: ${BUILD_DIR}/bin
 
-Runtime tips for this APU (numbers from gfx1151, 28 min podcast, see scripts/bench-ryzen-ai.py):
+Runtime tips for this APU (numbers from a Strix Halo gfx1151, 28 min podcast, see scripts/bench-ryzen-ai.py):
   - Best model for accuracy and speed: ./models/download-ggml-model.sh large-v3-turbo-q8_0
     (53x real time, half the size of large-v3-turbo and 40% faster)
   - The GPU is used by default (-ng disables it), flash attention is on by default (-nfa disables it)
