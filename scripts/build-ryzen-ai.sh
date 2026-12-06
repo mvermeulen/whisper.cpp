@@ -17,7 +17,10 @@
 # Extra args after "--" go to cmake configure, e.g.:
 #   ./scripts/build-ryzen-ai.sh -- -DWHISPER_SDL2=ON -DWHISPER_COMMON_FFMPEG=ON
 #
-# Runtime settings the build needs (e.g. HSA_OVERRIDE_GFX_VERSION) are written to <build dir>/ryzen-ai.env:
+# Tested with AMD ROCm 10.2 (amdrocm-core-sdk10.2-gfx1150) and with the Ubuntu 26.04 distro ROCm 7.1 packages.
+#
+# Runtime settings the build needs (HSA_OVERRIDE_GFX_VERSION, only for the distro packages) are written to
+# <build dir>/ryzen-ai.env:
 #   set -a; . build-rocm/ryzen-ai.env; set +a; build-rocm/bin/whisper-cli ...
 
 set -euo pipefail
@@ -97,8 +100,10 @@ fi
 
 # rocBLAS must ship kernels for the GPU or the first matrix multiply aborts with
 # "rocBLAS error: Cannot read .../TensileLibrary.dat ... for GPU arch : gfx1150".
+# AMD's ROCm 10.2 packages (amdrocm-*10.2-gfx1150, root /opt/rocm/core-10.2) ship gfx1150 kernels in
+# lib/rocblas/library/gfx1150, so the GPU is targeted natively and no override is needed.
 # Ubuntu 26.04 rocBLAS 7.1 has gfx1151 kernels but none for gfx1150 (Ryzen AI 300 / Radeon 880M/890M). Both are
-# RDNA 3.5, so build for gfx1151 and make the runtime treat the GPU as one with HSA_OVERRIDE_GFX_VERSION.
+# RDNA 3.5, so there build for gfx1151 and make the runtime treat the GPU as one with HSA_OVERRIDE_GFX_VERSION.
 HSA_OVERRIDE=""
 ROCBLAS_LIB="$(ls -d "${ROCM_PATH}"/lib/rocblas/library "${ROCM_PATH}/lib/${MULTIARCH}"/rocblas/*/library 2>/dev/null | head -1 || true)"
 if [ -n "${ROCBLAS_LIB}" ] && [[ "${GPU_ARCH}" != *";"* ]] && ! compgen -G "${ROCBLAS_LIB}/*${GPU_ARCH}*" >/dev/null; then
