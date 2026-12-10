@@ -58,6 +58,26 @@ export ROCM_PATH
 export HIP_PATH="${ROCM_PATH}"
 export HIPCXX="${HIP_CLANG_DIR}/clang"
 
+# Debian/Ubuntu ROCm packages (ROCm root /usr) use a multiarch layout that clang and CMake do not find on their own:
+#   - the device libraries live in the clang resource dir (package rocm-device-libs-NN), not in /usr/amdgcn/bitcode
+#   - hip-lang-config.cmake is in /usr/lib/x86_64-linux-gnu/cmake, CMake looks under the clang triple x86_64-pc-linux-gnu
+MULTIARCH="$(gcc -print-multiarch 2>/dev/null || echo x86_64-linux-gnu)"
+ROCM_LIB_ARGS=()
+if [ ! -d "${ROCM_PATH}/amdgcn/bitcode" ] && [ -z "${HIP_DEVICE_LIB_PATH:-}" ]; then
+    bc="$(ls -d "${HIP_CLANG_DIR}"/../lib/clang/*/amdgcn/bitcode 2>/dev/null | sort -V | tail -1 || true)"
+    if [ -n "${bc}" ]; then
+        HIP_DEVICE_LIB_PATH="$(realpath "${bc}")"
+        export HIP_DEVICE_LIB_PATH
+    else
+        echo "error: ROCm device libraries not found, install rocm-device-libs-$("${HIPCXX}" -dumpversion | cut -d. -f1)" >&2
+        exit 1
+    fi
+fi
+if [ ! -f "${ROCM_PATH}/lib/cmake/hip-lang/hip-lang-config.cmake" ] \
+    && [ -f "${ROCM_PATH}/lib/${MULTIARCH}/cmake/hip-lang/hip-lang-config.cmake" ]; then
+    ROCM_LIB_ARGS=(-DCMAKE_HIP_COMPILER_ROCM_LIB="${ROCM_PATH}/lib/${MULTIARCH}")
+fi
+
 if [ -z "${GPU_ARCH}" ]; then
     if command -v rocm_agent_enumerator &>/dev/null; then
         GPU_ARCH="$(rocm_agent_enumerator | grep -v '^gfx000$' | sort -u | paste -sd ';' -)"
@@ -91,7 +111,7 @@ fi
 
 # GGML_NATIVE: -march=native, picks up Zen 5 AVX-512 (VNNI, BF16, VBMI) for the CPU backend
 # GGML_HIP_NO_VMM=ON is the default and is what the APU needs
-cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" "${GENERATOR[@]}" "${LAUNCHER[@]}" \
+cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" "${GENERATOR[@]}" "${LAUNCHER[@]}" "${ROCM_LIB_ARGS[@]}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DGGML_NATIVE=ON \
     -DGGML_LTO="${LTO}" \
